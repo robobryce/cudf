@@ -118,6 +118,7 @@ __launch_bounds__(block_size) CUDF_KERNEL void range_sum_from_orderby_prefix_all
   DeltaType const* __restrict__ preceding_delta,
   DeltaType const* __restrict__ following_delta,
   order sort_order,
+  bool following_is_zero,
   mutable_column_device_view output)
 {
   thread_index_type i            = blockIdx.x * block_size + threadIdx.x;
@@ -132,8 +133,17 @@ __launch_bounds__(block_size) CUDF_KERNEL void range_sum_from_orderby_prefix_all
 
   auto active_threads = __ballot_sync(0xffff'ffffu, i < num_rows);
   while (i < num_rows) {
+    auto const following_distance = [&]() {
+      if constexpr (!cuda::std::is_floating_point_v<OrderbyType>) {
+        if (following_is_zero &&
+            (i + 1 >= num_rows || !(orderby_begin[i + 1] == orderby_begin[i]))) {
+          return size_type{0};
+        }
+      }
+      return following(i);
+    }();
     auto const start = i - preceding(i) + 1;
-    auto const end   = i + following(i) + 1;
+    auto const end   = i + following_distance + 1;
     auto const prior = start > 0 ? prefix[start - 1] : OutputType{};
     output.element<OutputType>(i) = prefix[end - 1] - prior;
 
@@ -257,7 +267,8 @@ struct direct_range_sum_orderby_dispatcher {
       }
 
       static_cast<void>(range_comparable_value<OrderbyType>(preceding, orderby.type(), stream));
-      static_cast<void>(range_comparable_value<OrderbyType>(following, orderby.type(), stream));
+      auto const following_value = range_comparable_value<OrderbyType>(following, orderby.type(), stream);
+      auto const following_is_zero = following_value == range_rep_type<OrderbyType>{0};
 
       auto const result_type = cudf::is_fixed_point<InputType>()
                                  ? data_type{type_to_id<ResultType>(), input.type().scale()}
@@ -292,6 +303,7 @@ struct direct_range_sum_orderby_dispatcher {
           static_cast<RangeScalarType const&>(preceding.range_scalar()).data(),
           static_cast<RangeScalarType const&>(following.range_scalar()).data(),
           sort_order,
+          following_is_zero,
           *d_output);
       CUDF_CHECK_CUDA(stream.value());
 
