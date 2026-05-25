@@ -689,15 +689,21 @@ __device__ size_type following_zero_distance_ascending(
   return cuda::std::distance(orderby_begin + row + 1, upper);
 }
 
-__device__ void atomic_add_int64(int64_t* address, int64_t value)
+template <typename InputType>
+__device__ int64_t sum_input_range(InputType const* __restrict__ input,
+                                   size_type first,
+                                   size_type last)
 {
-  atomicAdd(reinterpret_cast<unsigned long long int*>(address),
-            static_cast<unsigned long long int>(value));
+  int64_t sum{0};
+  for (auto row = first; row < last; ++row) {
+    sum += static_cast<int64_t>(input[row]);
+  }
+  return sum;
 }
 
 template <typename OrderbyType, typename DeltaType, typename InputType, int block_size>
 __launch_bounds__(block_size) CUDF_KERNEL
-  void range_sum_delta_events_asc_zero_all_valid(
+  void range_sum_row_deltas_asc_zero_all_valid(
     size_type num_rows,
     InputType const* __restrict__ input,
     typename column_device_view::const_iterator<OrderbyType> orderby_begin,
@@ -706,31 +712,31 @@ __launch_bounds__(block_size) CUDF_KERNEL
 {
   thread_index_type i            = blockIdx.x * block_size + threadIdx.x;
   thread_index_type const stride = block_size * gridDim.x;
-  rolling::less<OrderbyType> less{};
 
   while (i < num_rows) {
     auto const row       = static_cast<size_type>(i);
     auto const row_value = orderby_begin[row];
-    auto const start     = [&]() {
-      if (row == 0 || !(orderby_begin[row - 1] == row_value)) { return row; }
 
-      auto const lower =
-        thrust::lower_bound(thrust::seq, orderby_begin, orderby_begin + row, row_value, less);
-      return static_cast<size_type>(cuda::std::distance(orderby_begin, lower));
-    }();
+    if (row > 0 && orderby_begin[row - 1] == row_value) {
+      output_delta[row] = int64_t{0};
+    } else {
+      auto const group_end =
+        row + following_zero_distance_ascending(row, num_rows, orderby_begin) + 1;
+      auto const start = [&]() {
+        auto const preceding_distance =
+          preceding_distance_exponential_ascending_closed(row, orderby_begin, preceding_delta);
+        return row - preceding_distance + 1;
+      }();
+      auto const previous_start = [&]() {
+        if (row == 0) { return size_type{0}; }
+        auto const preceding_distance =
+          preceding_distance_exponential_ascending_closed(row - 1, orderby_begin, preceding_delta);
+        return row - preceding_distance;
+      }();
 
-    auto const [last_including_value, _] =
-      rolling::saturating<cuda::std::plus<>>{}(row_value, *preceding_delta);
-    auto const end = thrust::upper_bound(thrust::seq,
-                                         orderby_begin + row + 1,
-                                         orderby_begin + num_rows,
-                                         last_including_value,
-                                         less);
-    auto const end_index = static_cast<size_type>(cuda::std::distance(orderby_begin, end));
-    auto const value     = static_cast<int64_t>(input[row]);
-
-    atomic_add_int64(output_delta + start, value);
-    if (end_index < num_rows) { atomic_add_int64(output_delta + end_index, -value); }
+      output_delta[row] =
+        sum_input_range(input, row, group_end) - sum_input_range(input, previous_start, start);
+    }
 
     i += stride;
   }
@@ -942,16 +948,13 @@ struct direct_range_sum_orderby_dispatcher {
           auto output =
             make_fixed_width_column(result_type, input.size(), mask_state::UNALLOCATED, stream, mr);
           auto const output_data = output->mutable_view().data<ResultDeviceType>();
-          CUDF_CUDA_TRY(cudaMemsetAsync(
-            output_data, 0, input.size() * sizeof(ResultDeviceType), stream.value()));
-
           auto d_orderby              = column_device_view::create(orderby, stream);
           auto constexpr block_size   = 256;
           auto const grid             = cudf::detail::grid_1d(input.size(), block_size);
-          range_sum_delta_events_asc_zero_all_valid<OrderbyType,
-                                                    RangeDeviceType,
-                                                    InputDeviceType,
-                                                    block_size>
+          range_sum_row_deltas_asc_zero_all_valid<OrderbyType,
+                                                  RangeDeviceType,
+                                                  InputDeviceType,
+                                                  block_size>
             <<<grid.num_blocks, block_size, 0, stream.value()>>>(
               input.size(),
               input.begin<InputDeviceType>(),
