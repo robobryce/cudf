@@ -180,46 +180,6 @@ CUDF_KERNEL void sorted_int32_group_bounds_kernel(int32_t const* __restrict__ ke
   }
 }
 
-CUDF_KERNEL void grouped_delta_scan_carries_kernel(int64_t const* __restrict__ output,
-                                                   group_bound const* __restrict__ group_bounds,
-                                                   int64_t* __restrict__ group_carries,
-                                                   size_type num_groups)
-{
-  thread_index_type i            = blockIdx.x * blockDim.x + threadIdx.x;
-  thread_index_type const stride = blockDim.x * gridDim.x;
-
-  while (i < num_groups) {
-    auto const group = static_cast<size_type>(i);
-    auto const start = group_bounds[group].start;
-    group_carries[group] = start > 0 ? output[start - 1] : int64_t{0};
-    i += stride;
-  }
-}
-
-template <int block_size>
-CUDF_KERNEL void grouped_delta_scan_subtract_carries_kernel(group_bound const* __restrict__ group_bounds,
-                                                            int64_t const* __restrict__ group_carries,
-                                                            int64_t* __restrict__ output,
-                                                            size_type num_groups,
-                                                            size_type blocks_per_group)
-{
-  auto const group = static_cast<size_type>(blockIdx.x / blocks_per_group);
-  if (group >= num_groups) { return; }
-
-  auto const carry = group_carries[group];
-  if (carry == 0) { return; }
-
-  auto const block_in_group = static_cast<size_type>(blockIdx.x) - group * blocks_per_group;
-  auto const bounds         = group_bounds[group];
-  auto row = bounds.start + block_in_group * block_size + static_cast<size_type>(threadIdx.x);
-  auto const stride = blocks_per_group * block_size;
-
-  while (row < bounds.end) {
-    output[row] -= carry;
-    row += stride;
-  }
-}
-
 bool can_use_grouped_prefix_sum(column_view const& input,
                                 column_view const& default_outputs,
                                 size_type preceding_window,
@@ -449,11 +409,6 @@ std::unique_ptr<column> grouped_prefix_sum_sorted_int32_all_valid_window(
   auto const output_view = output->mutable_view();
 
   if (num_groups > 0) {
-    auto constexpr block_size = 256;
-    auto const rows_per_group_block = num_groups * block_size;
-    auto const blocks_per_group =
-      (input.size() + rows_per_group_block - 1) / rows_per_group_block;
-
     auto const input_begin = input.begin<int32_t>();
     auto const keys_begin  = group_keys.begin<int32_t>();
     auto const delta_begin = cudf::detail::make_counting_transform_iterator(
@@ -466,29 +421,14 @@ std::unique_ptr<column> grouped_prefix_sum_sorted_int32_all_valid_window(
         return addend - drop;
       });
 
-    thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                           delta_begin,
-                           delta_begin + input.size(),
-                           output_view.begin<int64_t>(),
-                           cuda::std::plus<int64_t>{});
-
-    if (num_groups > 1) {
-      auto group_carries =
-        rmm::device_uvector<int64_t>{static_cast<std::size_t>(num_groups),
-                                     stream,
-                                     cudf::get_current_device_resource_ref()};
-      auto const carry_grid = cudf::detail::grid_1d(num_groups, block_size);
-      grouped_delta_scan_carries_kernel<<<carry_grid.num_blocks, block_size, 0, stream.value()>>>(
-        output_view.data<int64_t>(), group_bounds.data(), group_carries.data(), num_groups);
-      grouped_delta_scan_subtract_carries_kernel<block_size>
-        <<<num_groups * blocks_per_group, block_size, 0, stream.value()>>>(
-          group_bounds.data(),
-          group_carries.data(),
-          output_view.data<int64_t>(),
-          num_groups,
-          blocks_per_group);
-      CUDF_CHECK_CUDA(stream.value());
-    }
+    thrust::inclusive_scan_by_key(
+      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      keys_begin,
+      keys_begin + input.size(),
+      delta_begin,
+      output_view.begin<int64_t>(),
+      cuda::std::equal_to<int32_t>{},
+      cuda::std::plus<int64_t>{});
     return output;
   }
 
