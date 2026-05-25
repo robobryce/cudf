@@ -4,6 +4,7 @@
  */
 
 #include "detail/optimized_unbounded_window.hpp"
+#include "detail/range_utils.cuh"
 #include "detail/range_window_bounds.hpp"
 #include "detail/rolling.cuh"
 #include "detail/rolling_udf.cuh"
@@ -109,6 +110,42 @@ __launch_bounds__(block_size) CUDF_KERNEL
   }
 }
 
+template <typename OrderbyType, typename DeltaType, typename OutputType, int block_size>
+__launch_bounds__(block_size) CUDF_KERNEL void range_sum_from_orderby_prefix_all_valid(
+  size_type num_rows,
+  OutputType const* __restrict__ prefix,
+  typename column_device_view::const_iterator<OrderbyType> orderby_begin,
+  DeltaType const* __restrict__ preceding_delta,
+  DeltaType const* __restrict__ following_delta,
+  order sort_order,
+  mutable_column_device_view output)
+{
+  thread_index_type i            = blockIdx.x * block_size + threadIdx.x;
+  thread_index_type const stride = block_size * gridDim.x;
+  auto const groups              = rolling::ungrouped{num_rows};
+  auto const preceding =
+    rolling::bounded_distance_functor<rolling::ungrouped, OrderbyType, DeltaType, bounded_closed>{
+      groups, rolling::direction::PRECEDING, sort_order, orderby_begin, preceding_delta};
+  auto const following =
+    rolling::bounded_distance_functor<rolling::ungrouped, OrderbyType, DeltaType, bounded_closed>{
+      groups, rolling::direction::FOLLOWING, sort_order, orderby_begin, following_delta};
+
+  auto active_threads = __ballot_sync(0xffff'ffffu, i < num_rows);
+  while (i < num_rows) {
+    auto const start = i - preceding(i) + 1;
+    auto const end   = i + following(i) + 1;
+    auto const prior = start > 0 ? prefix[start - 1] : OutputType{};
+    output.element<OutputType>(i) = prefix[end - 1] - prior;
+
+    if (0 == threadIdx.x % cudf::detail::warp_size) {
+      output.set_mask_word(cudf::word_index(i), active_threads);
+    }
+
+    i += stride;
+    active_threads = __ballot_sync(active_threads, i < num_rows);
+  }
+}
+
 struct range_sum_prefix_dispatcher {
   template <typename InputType>
   std::unique_ptr<column> operator()(column_view const& input,
@@ -190,6 +227,102 @@ struct range_sum_prefix_dispatcher {
   }
 };
 
+template <typename InputType>
+struct direct_range_sum_orderby_dispatcher {
+  template <typename OrderbyType>
+  std::unique_ptr<column> operator()(column_view const& input,
+                                     column_view const& orderby,
+                                     order sort_order,
+                                     range_window_bounds const& preceding,
+                                     range_window_bounds const& following,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr) const
+  {
+    if constexpr (!(cudf::is_timestamp<OrderbyType>() || cudf::is_numeric_not_bool<OrderbyType>()) ||
+                  !cudf::detail::is_valid_aggregation<InputType, aggregation::SUM>() ||
+                  cuda::std::is_void_v<target_type_t<InputType, aggregation::SUM>> ||
+                  !cudf::is_fixed_width<InputType>()) {
+      return nullptr;
+    } else {
+      using ResultType        = target_type_t<InputType, aggregation::SUM>;
+      using InputDeviceType   = device_storage_type_t<InputType>;
+      using ResultDeviceType  = device_storage_type_t<ResultType>;
+      using RangeType         = cudf::detail::range_type<OrderbyType>;
+      using RangeScalarType   = cudf::scalar_type_t<RangeType>;
+      using RangeDeviceType   = device_storage_type_t<RangeType>;
+
+      if (preceding.range_scalar().type().id() != cudf::type_to_id<RangeType>() ||
+          following.range_scalar().type().id() != cudf::type_to_id<RangeType>()) {
+        return nullptr;
+      }
+
+      static_cast<void>(range_comparable_value<OrderbyType>(preceding, orderby.type(), stream));
+      static_cast<void>(range_comparable_value<OrderbyType>(following, orderby.type(), stream));
+
+      auto const result_type = cudf::is_fixed_point<InputType>()
+                                 ? data_type{type_to_id<ResultType>(), input.type().scale()}
+                                 : data_type{type_to_id<ResultType>()};
+
+      auto prefix =
+        make_fixed_width_column(result_type, input.size(), mask_state::UNALLOCATED, stream, mr);
+      auto output =
+        make_fixed_width_column(result_type, input.size(), mask_state::UNINITIALIZED, stream, mr);
+
+      auto d_input = column_device_view::create(input, stream);
+      auto const input_begin =
+        thrust::make_transform_iterator(d_input->begin<InputDeviceType>(),
+                                        [] __device__(InputDeviceType value) -> ResultDeviceType {
+                                          return static_cast<ResultDeviceType>(value);
+                                        });
+
+      thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                             input_begin,
+                             input_begin + input.size(),
+                             prefix->mutable_view().begin<ResultDeviceType>());
+
+      auto d_orderby = column_device_view::create(orderby, stream);
+      auto d_output  = mutable_column_device_view::create(output->mutable_view(), stream);
+      auto constexpr block_size = 256;
+      auto const grid           = cudf::detail::grid_1d(input.size(), block_size);
+      range_sum_from_orderby_prefix_all_valid<OrderbyType, RangeDeviceType, ResultDeviceType, block_size>
+        <<<grid.num_blocks, block_size, 0, stream.value()>>>(
+          input.size(),
+          prefix->view().begin<ResultDeviceType>(),
+          d_orderby->begin<OrderbyType>(),
+          static_cast<RangeScalarType const&>(preceding.range_scalar()).data(),
+          static_cast<RangeScalarType const&>(following.range_scalar()).data(),
+          sort_order,
+          *d_output);
+      CUDF_CHECK_CUDA(stream.value());
+
+      output->set_null_count(0);
+      return output;
+    }
+  }
+};
+
+struct direct_range_sum_input_dispatcher {
+  template <typename InputType>
+  std::unique_ptr<column> operator()(column_view const& input,
+                                     column_view const& orderby,
+                                     order sort_order,
+                                     range_window_bounds const& preceding,
+                                     range_window_bounds const& following,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr) const
+  {
+    return cudf::type_dispatcher(orderby.type(),
+                                 direct_range_sum_orderby_dispatcher<InputType>{},
+                                 input,
+                                 orderby,
+                                 sort_order,
+                                 preceding,
+                                 following,
+                                 stream,
+                                 mr);
+  }
+};
+
 std::unique_ptr<column> try_range_sum_prefix_rolling(column_view const& input,
                                                      column_view const& preceding,
                                                      column_view const& following,
@@ -207,6 +340,34 @@ std::unique_ptr<column> try_range_sum_prefix_rolling(column_view const& input,
                                following,
                                min_periods,
                                current_row_always_in_window,
+                               stream,
+                               mr);
+}
+
+std::unique_ptr<column> try_direct_range_sum_prefix_rolling(table_view const& group_keys,
+                                                            column_view const& orderby,
+                                                            order sort_order,
+                                                            column_view const& input,
+                                                            range_window_bounds const& preceding,
+                                                            range_window_bounds const& following,
+                                                            size_type min_periods,
+                                                            rolling_aggregation const& aggr,
+                                                            rmm::cuda_stream_view stream,
+                                                            rmm::device_async_resource_ref mr)
+{
+  if (group_keys.num_columns() != 0 || aggr.kind != aggregation::SUM || input.has_nulls() ||
+      orderby.has_nulls() || min_periods > 1 || preceding.is_unbounded() ||
+      following.is_unbounded() || preceding.is_current_row() || following.is_current_row()) {
+    return nullptr;
+  }
+
+  return cudf::type_dispatcher(input.type(),
+                               direct_range_sum_input_dispatcher{},
+                               input,
+                               orderby,
+                               sort_order,
+                               preceding,
+                               following,
                                stream,
                                mr);
 }
@@ -571,6 +732,19 @@ std::unique_ptr<column> grouped_range_rolling_window(table_view const& group_key
   if (can_optimize_unbounded_window(
         preceding.is_unbounded(), following.is_unbounded(), min_periods, aggr)) {
     return optimized_unbounded_window(group_keys, input, aggr, stream, mr);
+  }
+
+  if (auto result = try_direct_range_sum_prefix_rolling(group_keys,
+                                                        order_by_column,
+                                                        order,
+                                                        input,
+                                                        preceding,
+                                                        following,
+                                                        min_periods,
+                                                        aggr,
+                                                        stream,
+                                                        mr)) {
+    return result;
   }
 
   auto get_window_type = [](range_window_bounds const& bound) -> range_window_type {
