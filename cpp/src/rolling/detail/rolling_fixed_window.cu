@@ -10,10 +10,121 @@
 #include <cudf/detail/aggregation/aggregation.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/device_uvector.hpp>
+#include <rmm/exec_policy.hpp>
+
+#include <cuda/std/algorithm>
+#include <cuda/std/functional>
+#include <thrust/scan.h>
+
+#include <type_traits>
+
 namespace cudf::detail {
+namespace {
+
+template <typename OutputType, int block_size>
+CUDF_KERNEL void fixed_sum_difference_kernel(OutputType const* __restrict__ prefix,
+                                             OutputType* __restrict__ output,
+                                             size_type num_rows,
+                                             size_type preceding_window,
+                                             size_type following_window)
+{
+  thread_index_type i            = blockIdx.x * block_size + threadIdx.x;
+  thread_index_type const stride = block_size * gridDim.x;
+  auto const n                   = static_cast<int64_t>(num_rows);
+
+  while (i < num_rows) {
+    auto const row = static_cast<int64_t>(i);
+    auto const start =
+      static_cast<size_type>(cuda::std::max(int64_t{0},
+                                            row - static_cast<int64_t>(preceding_window) +
+                                              int64_t{1}));
+    auto const end =
+      static_cast<size_type>(cuda::std::min(n,
+                                            row + static_cast<int64_t>(following_window) +
+                                              int64_t{1}));
+
+    auto window_sum = prefix[end - 1];
+    if (start > 0) { window_sum -= prefix[start - 1]; }
+    output[i] = window_sum;
+
+    i += stride;
+  }
+}
+
+template <typename InputType>
+std::unique_ptr<column> fixed_sum_prefix_window(column_view const& input,
+                                                size_type preceding_window,
+                                                size_type following_window,
+                                                rmm::cuda_stream_view stream,
+                                                rmm::device_async_resource_ref mr)
+{
+  using InputStorage = device_storage_type_t<InputType>;
+  using OutputType   = device_storage_type_t<target_type_t<InputType, aggregation::SUM>>;
+
+  auto prefix      = rmm::device_uvector<OutputType>(input.size(), stream);
+  auto input_begin = input.begin<InputStorage>();
+  auto value_begin = cudf::detail::make_counting_transform_iterator(
+    size_type{0}, [input_begin] __device__(size_type i) -> OutputType {
+      return static_cast<OutputType>(input_begin[i]);
+    });
+
+  thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                         value_begin,
+                         value_begin + input.size(),
+                         prefix.begin(),
+                         cuda::std::plus<OutputType>{});
+
+  auto output =
+    make_fixed_width_column(data_type{type_to_id<target_type_t<InputType, aggregation::SUM>>()},
+                            input.size(),
+                            mask_state::ALL_VALID,
+                            stream,
+                            mr);
+
+  auto constexpr block_size = 256;
+  auto const grid           = cudf::detail::grid_1d(input.size(), block_size);
+  fixed_sum_difference_kernel<OutputType, block_size>
+    <<<grid.num_blocks, block_size, 0, stream.value()>>>(prefix.data(),
+                                                         output->mutable_view().begin<OutputType>(),
+                                                         input.size(),
+                                                         preceding_window,
+                                                         following_window);
+
+  CUDF_CHECK_CUDA(stream.value());
+  return output;
+}
+
+struct fixed_sum_prefix_dispatcher {
+  template <typename InputType>
+  std::unique_ptr<column> operator()(column_view const& input,
+                                     size_type preceding_window,
+                                     size_type following_window,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr) const
+    requires(std::is_integral_v<InputType> && sizeof(InputType) < sizeof(int64_t))
+  {
+    return fixed_sum_prefix_window<InputType>(input, preceding_window, following_window, stream, mr);
+  }
+
+  template <typename InputType>
+  std::unique_ptr<column> operator()(column_view const&,
+                                     size_type,
+                                     size_type,
+                                     rmm::cuda_stream_view,
+                                     rmm::device_async_resource_ref) const
+    requires(!(std::is_integral_v<InputType> && sizeof(InputType) < sizeof(int64_t)))
+  {
+    return nullptr;
+  }
+};
+
+}  // namespace
 
 // Applies a fixed-size rolling window function to the values in a column.
 std::unique_ptr<column> rolling_window(column_view const& input,
@@ -49,6 +160,18 @@ std::unique_ptr<column> rolling_window(column_view const& input,
                                             stream,
                                             mr);
   } else {
+    if (agg.kind == aggregation::SUM && default_outputs.is_empty() && !input.has_nulls() &&
+        min_periods == 1 && preceding_window > 0 && following_window >= 0) {
+      auto prefix_result = cudf::type_dispatcher(input.type(),
+                                                 fixed_sum_prefix_dispatcher{},
+                                                 input,
+                                                 preceding_window,
+                                                 following_window,
+                                                 stream,
+                                                 mr);
+      if (prefix_result) { return prefix_result; }
+    }
+
     namespace utils = cudf::detail::rolling;
     auto groups     = utils::ungrouped{input.size()};
     auto preceding =
