@@ -402,6 +402,31 @@ std::unique_ptr<column> grouped_prefix_sum_sorted_int32_all_valid_window(
     make_fixed_width_column(data_type{type_id::INT64}, input.size(), mask_state::ALL_VALID, stream, mr);
   if (input.is_empty()) { return output; }
 
+  if (preceding_window >= 4096) {
+    auto const output_view = output->mutable_view();
+    auto const input_begin = input.begin<int32_t>();
+    auto const keys_begin  = group_keys.begin<int32_t>();
+    auto const delta_begin = cudf::detail::make_counting_transform_iterator(
+      size_type{0}, [input_begin, keys_begin, preceding_window] __device__(size_type i) -> int64_t {
+        auto const addend = static_cast<int64_t>(input_begin[i]);
+        auto const drop =
+          i >= preceding_window && keys_begin[i] == keys_begin[i - preceding_window]
+            ? static_cast<int64_t>(input_begin[i - preceding_window])
+            : int64_t{0};
+        return addend - drop;
+      });
+
+    thrust::inclusive_scan_by_key(
+      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      keys_begin,
+      keys_begin + input.size(),
+      delta_begin,
+      output_view.begin<int64_t>(),
+      cuda::std::equal_to<int32_t>{},
+      cuda::std::plus<int64_t>{});
+    return output;
+  }
+
   constexpr size_type max_fast_groups = 4096;
   auto group_bounds =
     rmm::device_uvector<group_bound>{max_fast_groups, stream, cudf::get_current_device_resource_ref()};
