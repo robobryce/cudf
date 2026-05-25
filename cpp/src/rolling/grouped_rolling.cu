@@ -180,6 +180,46 @@ CUDF_KERNEL void sorted_int32_group_bounds_kernel(int32_t const* __restrict__ ke
   }
 }
 
+CUDF_KERNEL void grouped_delta_scan_carries_kernel(int64_t const* __restrict__ output,
+                                                   group_bound const* __restrict__ group_bounds,
+                                                   int64_t* __restrict__ group_carries,
+                                                   size_type num_groups)
+{
+  thread_index_type i            = blockIdx.x * blockDim.x + threadIdx.x;
+  thread_index_type const stride = blockDim.x * gridDim.x;
+
+  while (i < num_groups) {
+    auto const group = static_cast<size_type>(i);
+    auto const start = group_bounds[group].start;
+    group_carries[group] = start > 0 ? output[start - 1] : int64_t{0};
+    i += stride;
+  }
+}
+
+template <int block_size>
+CUDF_KERNEL void grouped_delta_scan_subtract_carries_kernel(group_bound const* __restrict__ group_bounds,
+                                                            int64_t const* __restrict__ group_carries,
+                                                            int64_t* __restrict__ output,
+                                                            size_type num_groups,
+                                                            size_type blocks_per_group)
+{
+  auto const group = static_cast<size_type>(blockIdx.x / blocks_per_group);
+  if (group >= num_groups) { return; }
+
+  auto const carry = group_carries[group];
+  if (carry == 0) { return; }
+
+  auto const block_in_group = static_cast<size_type>(blockIdx.x) - group * blocks_per_group;
+  auto const bounds         = group_bounds[group];
+  auto row = bounds.start + block_in_group * block_size + static_cast<size_type>(threadIdx.x);
+  auto const stride = blocks_per_group * block_size;
+
+  while (row < bounds.end) {
+    output[row] -= carry;
+    row += stride;
+  }
+}
+
 bool can_use_grouped_prefix_sum(column_view const& input,
                                 column_view const& default_outputs,
                                 size_type preceding_window,
@@ -398,9 +438,9 @@ std::unique_ptr<column> grouped_prefix_sum_sorted_int32_all_valid_window(
   rmm::cuda_stream_view stream,
   rmm::device_async_resource_ref mr)
 {
-  auto prefix_sums = grouped_global_prefix_sum(input, stream, mr);
-  auto output      = make_fixed_width_column(
-    prefix_sums->type(), input.size(), mask_state::ALL_VALID, stream, mr);
+  auto output =
+    make_fixed_width_column(data_type{type_id::INT64}, input.size(), mask_state::ALL_VALID, stream, mr);
+  if (input.is_empty()) { return output; }
 
   constexpr size_type max_fast_groups = 4096;
   auto group_bounds =
@@ -413,17 +453,46 @@ std::unique_ptr<column> grouped_prefix_sum_sorted_int32_all_valid_window(
     auto const rows_per_group_block = num_groups * block_size;
     auto const blocks_per_group =
       (input.size() + rows_per_group_block - 1) / rows_per_group_block;
-    grouped_prefix_sum_rolling_all_valid_bounds_kernel<block_size>
-      <<<num_groups * blocks_per_group, block_size, 0, stream.value()>>>(
-        prefix_sums->view().data<int64_t>(),
-        group_bounds.data(),
-        output_view.data<int64_t>(),
-        num_groups,
-        blocks_per_group,
-        preceding_window);
+
+    auto const input_begin = input.begin<int32_t>();
+    auto const keys_begin  = group_keys.begin<int32_t>();
+    auto const delta_begin = cudf::detail::make_counting_transform_iterator(
+      size_type{0}, [input_begin, keys_begin, preceding_window] __device__(size_type i) -> int64_t {
+        auto const addend = static_cast<int64_t>(input_begin[i]);
+        auto const drop =
+          i >= preceding_window && keys_begin[i] == keys_begin[i - preceding_window]
+            ? static_cast<int64_t>(input_begin[i - preceding_window])
+            : int64_t{0};
+        return addend - drop;
+      });
+
+    thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                           delta_begin,
+                           delta_begin + input.size(),
+                           output_view.begin<int64_t>(),
+                           cuda::std::plus<int64_t>{});
+
+    if (num_groups > 1) {
+      auto group_carries =
+        rmm::device_uvector<int64_t>{static_cast<std::size_t>(num_groups),
+                                     stream,
+                                     cudf::get_current_device_resource_ref()};
+      auto const carry_grid = cudf::detail::grid_1d(num_groups, block_size);
+      grouped_delta_scan_carries_kernel<<<carry_grid.num_blocks, block_size, 0, stream.value()>>>(
+        output_view.data<int64_t>(), group_bounds.data(), group_carries.data(), num_groups);
+      grouped_delta_scan_subtract_carries_kernel<block_size>
+        <<<num_groups * blocks_per_group, block_size, 0, stream.value()>>>(
+          group_bounds.data(),
+          group_carries.data(),
+          output_view.data<int64_t>(),
+          num_groups,
+          blocks_per_group);
+      CUDF_CHECK_CUDA(stream.value());
+    }
     return output;
   }
 
+  auto prefix_sums         = grouped_global_prefix_sum(input, stream, mr);
   auto const group_offsets = sorted_int32_group_offsets(group_keys, stream);
   launch_grouped_prefix_sum_rolling_all_valid(prefix_sums->view().data<int64_t>(),
                                               group_offsets,
