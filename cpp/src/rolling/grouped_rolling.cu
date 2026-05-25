@@ -16,20 +16,28 @@
 #include <cudf/detail/groupby/sort_helper.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/cast_functor.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/rolling.hpp>
 #include <cudf/rolling/range_window_bounds.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/cuda_stream_view.hpp>
+#include <rmm/device_buffer.hpp>
 
+#include <cub/device/device_scan.cuh>
 #include <cuda/functional>
+#include <cuda/std/algorithm>
 #include <cuda/std/functional>
 #include <cuda/std/type_traits>
+#include <thrust/copy.h>
+#include <thrust/count.h>
+#include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/scan.h>
 
@@ -38,6 +46,262 @@ namespace cudf {
 namespace detail {
 
 namespace {
+
+template <int block_size>
+CUDF_KERNEL void grouped_prefix_sum_rolling_kernel(int64_t const* __restrict__ prefix_sums,
+                                                   size_type const* __restrict__ group_labels,
+                                                   size_type const* __restrict__ group_offsets,
+                                                   mutable_column_device_view output,
+                                                   size_type* __restrict__ output_valid_count,
+                                                   size_type num_rows,
+                                                   size_type preceding_window,
+                                                   size_type min_periods)
+{
+  thread_index_type i            = blockIdx.x * block_size + threadIdx.x;
+  thread_index_type const stride = block_size * gridDim.x;
+
+  size_type warp_valid_count{0};
+
+  auto active_threads = __ballot_sync(0xffff'ffffu, i < num_rows);
+  while (i < num_rows) {
+    auto const row         = static_cast<size_type>(i);
+    auto const group_label = group_labels[row];
+    auto const group_start = group_offsets[group_label];
+    auto const start       = cuda::std::max(group_start, row - preceding_window + 1);
+    auto const count       = row - start + 1;
+    bool const is_valid    = count >= min_periods;
+
+    if (is_valid) {
+      auto const prior_sum = start > 0 ? prefix_sums[start - 1] : int64_t{0};
+      output.element<int64_t>(row) = prefix_sums[row] - prior_sum;
+    }
+
+    cudf::bitmask_type const result_mask{__ballot_sync(active_threads, is_valid)};
+    if (0 == threadIdx.x % cudf::detail::warp_size) {
+      output.set_mask_word(cudf::word_index(row), result_mask);
+      warp_valid_count += __popc(result_mask);
+    }
+
+    i += stride;
+    active_threads = __ballot_sync(active_threads, i < num_rows);
+  }
+
+  auto const block_valid_count =
+    cudf::detail::single_lane_block_sum_reduce<block_size, 0>(warp_valid_count);
+  if (threadIdx.x == 0) { atomicAdd(output_valid_count, block_valid_count); }
+}
+
+template <int block_size>
+CUDF_KERNEL void grouped_prefix_sum_rolling_all_valid_offsets_kernel(
+  int64_t const* __restrict__ prefix_sums,
+  size_type const* __restrict__ group_offsets,
+  int64_t* __restrict__ output,
+  size_type num_groups,
+  size_type blocks_per_group,
+  size_type preceding_window)
+{
+  auto const group = static_cast<size_type>(blockIdx.x / blocks_per_group);
+  if (group >= num_groups) { return; }
+
+  auto const block_in_group = static_cast<size_type>(blockIdx.x) - group * blocks_per_group;
+  auto const group_start    = group_offsets[group];
+  auto const group_end      = group_offsets[group + 1];
+  auto row = group_start + block_in_group * block_size + static_cast<size_type>(threadIdx.x);
+  auto const stride = blocks_per_group * block_size;
+
+  while (row < group_end) {
+    auto const start     = cuda::std::max(group_start, row - preceding_window + 1);
+    auto const prior_sum = start > 0 ? prefix_sums[start - 1] : int64_t{0};
+    output[row]          = prefix_sums[row] - prior_sum;
+
+    row += stride;
+  }
+}
+
+bool can_use_grouped_prefix_sum(column_view const& input,
+                                column_view const& default_outputs,
+                                size_type preceding_window,
+                                size_type following_window,
+                                rolling_aggregation const& aggr)
+{
+  return aggr.kind == aggregation::SUM && default_outputs.is_empty() && preceding_window > 0 &&
+         following_window == 0 && !input.has_nulls() && input.type().id() == type_id::INT32;
+}
+
+bool can_use_sorted_int32_group_offsets(table_view const& group_keys)
+{
+  return group_keys.num_columns() == 1 && group_keys.column(0).type().id() == type_id::INT32 &&
+         !group_keys.column(0).has_nulls();
+}
+
+struct sorted_int32_group_boundary {
+  int32_t const* keys;
+  size_type num_rows;
+
+  __device__ bool operator()(size_type i) const
+  {
+    return i == 0 || i == num_rows || keys[i] != keys[i - 1];
+  }
+};
+
+cudf::groupby::detail::sort::sort_groupby_helper::index_vector sorted_int32_group_offsets(
+  column_view const& keys,
+  rmm::cuda_stream_view stream)
+{
+  CUDF_FUNC_RANGE();
+
+  using index_vector = cudf::groupby::detail::sort::sort_groupby_helper::index_vector;
+  auto const boundary_count = keys.size() + 1;
+  auto const positions      = thrust::make_counting_iterator<size_type>(0);
+  auto const flags          = thrust::make_transform_iterator(
+    positions, sorted_int32_group_boundary{keys.begin<int32_t>(), keys.size()});
+  auto const num_offsets =
+    static_cast<size_type>(thrust::count(rmm::exec_policy_nosync(
+                                           stream, cudf::get_current_device_resource_ref()),
+                                         flags,
+                                         flags + boundary_count,
+                                         true));
+
+  auto group_offsets = index_vector(num_offsets, stream);
+  thrust::copy_if(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                  positions,
+                  positions + boundary_count,
+                  flags,
+                  group_offsets.begin(),
+                  cuda::std::identity{});
+  return group_offsets;
+}
+
+std::unique_ptr<column> grouped_global_prefix_sum(column_view const& input,
+                                                  rmm::cuda_stream_view stream,
+                                                  rmm::device_async_resource_ref mr)
+{
+  CUDF_FUNC_RANGE();
+
+  auto prefix_sums = make_fixed_width_column(
+    data_type{type_id::INT64}, input.size(), mask_state::UNALLOCATED, stream, mr);
+  if (input.is_empty()) { return prefix_sums; }
+
+  auto const input_begin =
+    thrust::make_transform_iterator(input.begin<int32_t>(), cudf::detail::cast_fn<int64_t>{});
+  auto const output_begin = prefix_sums->mutable_view().data<int64_t>();
+
+  void* temp_storage             = nullptr;
+  std::size_t temp_storage_bytes = 0;
+  CUDF_CUDA_TRY(cub::DeviceScan::InclusiveSum(temp_storage,
+                                              temp_storage_bytes,
+                                              input_begin,
+                                              output_begin,
+                                              input.size(),
+                                              stream.value()));
+
+  auto temp =
+    rmm::device_buffer{temp_storage_bytes, stream, cudf::get_current_device_resource_ref()};
+  CUDF_CUDA_TRY(cub::DeviceScan::InclusiveSum(temp.data(),
+                                              temp_storage_bytes,
+                                              input_begin,
+                                              output_begin,
+                                              input.size(),
+                                              stream.value()));
+
+  return prefix_sums;
+}
+
+void launch_grouped_prefix_sum_rolling_all_valid(
+  int64_t const* prefix_sums,
+  cudf::groupby::detail::sort::sort_groupby_helper::index_vector const& group_offsets,
+  int64_t* output,
+  size_type num_rows,
+  size_type preceding_window,
+  rmm::cuda_stream_view stream)
+{
+  if (num_rows == 0) { return; }
+
+  auto constexpr block_size = 256;
+  auto const num_groups     = static_cast<size_type>(group_offsets.size() - 1);
+  if (num_groups == 0) { return; }
+
+  auto const rows_per_group_block = num_groups * block_size;
+  auto const blocks_per_group = (num_rows + rows_per_group_block - 1) / rows_per_group_block;
+  grouped_prefix_sum_rolling_all_valid_offsets_kernel<block_size>
+    <<<num_groups * blocks_per_group, block_size, 0, stream.value()>>>(
+      prefix_sums, group_offsets.data(), output, num_groups, blocks_per_group, preceding_window);
+}
+
+std::unique_ptr<column> grouped_prefix_sum_rolling_window(
+  column_view const& input,
+  size_type preceding_window,
+  size_type min_periods,
+  cudf::groupby::detail::sort::sort_groupby_helper::index_vector const& group_offsets,
+  cudf::groupby::detail::sort::sort_groupby_helper::index_vector const& group_labels,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr)
+{
+  auto prefix_sums = grouped_global_prefix_sum(input, stream, mr);
+
+  auto const all_outputs_valid = min_periods <= 1;
+  auto output = make_fixed_width_column(prefix_sums->type(),
+                                        input.size(),
+                                        all_outputs_valid ? mask_state::ALL_VALID
+                                                          : mask_state::UNINITIALIZED,
+                                        stream,
+                                        mr);
+
+  auto constexpr block_size = 256;
+  if (all_outputs_valid) {
+    auto const output_view = output->mutable_view();
+    launch_grouped_prefix_sum_rolling_all_valid(prefix_sums->view().data<int64_t>(),
+                                                group_offsets,
+                                                output_view.data<int64_t>(),
+                                                input.size(),
+                                                preceding_window,
+                                                stream);
+    return output;
+  }
+
+  auto const d_prefix = column_device_view::create(prefix_sums->view(), stream);
+  auto const d_output = mutable_column_device_view::create(output->mutable_view(), stream);
+  auto d_valid_count =
+    cudf::detail::device_scalar<size_type>{0, stream, cudf::get_current_device_resource_ref()};
+
+  auto const grid = cudf::detail::grid_1d(input.size(), block_size);
+  grouped_prefix_sum_rolling_kernel<block_size>
+    <<<grid.num_blocks, block_size, 0, stream.value()>>>(d_prefix->data<int64_t>(),
+                                                         group_labels.data(),
+                                                         group_offsets.data(),
+                                                         *d_output,
+                                                         d_valid_count.data(),
+                                                         input.size(),
+                                                         preceding_window,
+                                                         min_periods);
+
+  auto const valid_count = d_valid_count.value(stream);
+  output->set_null_count(output->size() - valid_count);
+
+  return output;
+}
+
+std::unique_ptr<column> grouped_prefix_sum_rolling_all_valid_window(
+  column_view const& input,
+  size_type preceding_window,
+  cudf::groupby::detail::sort::sort_groupby_helper::index_vector const& group_offsets,
+  rmm::cuda_stream_view stream,
+  rmm::device_async_resource_ref mr)
+{
+  auto prefix_sums = grouped_global_prefix_sum(input, stream, mr);
+  auto output      = make_fixed_width_column(
+    prefix_sums->type(), input.size(), mask_state::ALL_VALID, stream, mr);
+
+  auto const output_view = output->mutable_view();
+  launch_grouped_prefix_sum_rolling_all_valid(prefix_sums->view().data<int64_t>(),
+                                              group_offsets,
+                                              output_view.data<int64_t>(),
+                                              input.size(),
+                                              preceding_window,
+                                              stream);
+
+  return output;
+}
 
 template <typename OutputType, int block_size>
 __launch_bounds__(block_size) CUDF_KERNEL
@@ -640,9 +904,16 @@ std::unique_ptr<column> grouped_rolling_window(table_view const& group_keys,
 
   using sort_groupby_helper = cudf::groupby::detail::sort::sort_groupby_helper;
 
+  auto const use_prefix_sum =
+    can_use_grouped_prefix_sum(input, default_outputs, preceding_window, following_window, aggr);
+  if (use_prefix_sum && min_periods <= 1 && can_use_sorted_int32_group_offsets(group_keys)) {
+    auto const group_offsets = sorted_int32_group_offsets(group_keys.column(0), stream);
+    return grouped_prefix_sum_rolling_all_valid_window(
+      input, preceding_window, group_offsets, stream, mr);
+  }
+
   sort_groupby_helper helper{group_keys, cudf::null_policy::INCLUDE, cudf::sorted::YES, {}};
   auto const& group_offsets{helper.group_offsets(stream)};
-  auto const& group_labels{helper.group_labels(stream)};
 
   // `group_offsets` are interpreted in adjacent pairs, each pair representing the offsets
   // of the first, and one past the last elements in a group.
@@ -657,6 +928,13 @@ std::unique_ptr<column> grouped_rolling_window(table_view const& group_keys,
   //   2. [0, 1000] indicates a single group, spanning the entire column (thus, equivalent to no
   //   groups.)
   //   3. [0, 500, 1000] indicates two equal-sized groups: [0,500), and [500,1000).
+
+  if (use_prefix_sum && min_periods <= 1) {
+    return grouped_prefix_sum_rolling_all_valid_window(
+      input, preceding_window, group_offsets, stream, mr);
+  }
+
+  auto const& group_labels{helper.group_labels(stream)};
 
   if (aggr.kind == aggregation::CUDA || aggr.kind == aggregation::PTX) {
     cudf::detail::preceding_window_wrapper grouped_preceding_window{
@@ -675,6 +953,11 @@ std::unique_ptr<column> grouped_rolling_window(table_view const& group_keys,
                                             stream,
                                             mr);
   } else {
+    if (use_prefix_sum) {
+      return grouped_prefix_sum_rolling_window(
+        input, preceding_window, min_periods, group_offsets, group_labels, stream, mr);
+    }
+
     namespace utils = cudf::detail::rolling;
     auto groups     = utils::grouped{group_labels.data(), group_offsets.data()};
     auto preceding =
