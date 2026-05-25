@@ -399,7 +399,8 @@ std::unique_ptr<column> grouped_prefix_sum_sorted_int32_all_valid_window(
   rmm::device_async_resource_ref mr)
 {
   auto output =
-    make_fixed_width_column(data_type{type_id::INT64}, input.size(), mask_state::ALL_VALID, stream, mr);
+    make_fixed_width_column(data_type{type_id::INT64}, input.size(), mask_state::UNINITIALIZED, stream, mr);
+  output->set_null_count(0);
   if (input.is_empty()) { return output; }
 
   if (preceding_window >= 4096) {
