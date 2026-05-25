@@ -670,6 +670,73 @@ __device__ size_type preceding_distance_exponential_ascending_closed(
                orderby_begin + i);
 }
 
+template <typename OrderbyType, typename DeltaType>
+__device__ size_type preceding_start_hint_ascending_closed(
+  size_type i,
+  typename column_device_view::const_iterator<OrderbyType> orderby_begin,
+  DeltaType const* __restrict__ row_delta)
+{
+  auto const [offset_value, _] =
+    rolling::saturating<cuda::std::minus<>>{}(orderby_begin[i], *row_delta);
+  rolling::less<OrderbyType> less{};
+
+  if constexpr (cuda::std::is_same_v<OrderbyType, timestamp_ms> &&
+                cuda::std::is_same_v<DeltaType, duration_ms>) {
+    auto const delta_ms = row_delta->count();
+    if (delta_ms >= 0) {
+      auto const hint = static_cast<size_type>(
+        cuda::std::min(static_cast<int64_t>(i), static_cast<int64_t>(delta_ms / 1000)));
+      auto const candidate        = i - hint;
+      auto constexpr linear_limit = size_type{8};
+
+      if (less(orderby_begin[candidate], offset_value)) {
+        size_type start{candidate + 1};
+        size_type steps{0};
+        while (start < i && less(orderby_begin[start], offset_value) && steps < linear_limit) {
+          ++start;
+          ++steps;
+        }
+
+        auto const lower = thrust::lower_bound(
+          thrust::seq, orderby_begin + start, orderby_begin + i + 1, offset_value, less);
+        return cuda::std::distance(orderby_begin, lower);
+      }
+
+      size_type start{candidate};
+      size_type steps{0};
+      while (start > 0 && !less(orderby_begin[start - 1], offset_value) && steps < linear_limit) {
+        --start;
+        ++steps;
+      }
+      if (start == 0 || less(orderby_begin[start - 1], offset_value)) { return start; }
+
+      size_type lo{0};
+      size_type hi{start + 1};
+      size_type step{1};
+
+      while (step <= start) {
+        auto const probe = start - step;
+        if (less(orderby_begin[probe], offset_value)) {
+          lo = probe + 1;
+          break;
+        }
+
+        hi = probe + 1;
+        if (probe == 0) { break; }
+        step = step > (start / 2) ? start + 1 : step * 2;
+      }
+
+      auto const lower =
+        thrust::lower_bound(thrust::seq, orderby_begin + lo, orderby_begin + hi, offset_value, less);
+      return cuda::std::distance(orderby_begin, lower);
+    }
+  }
+
+  auto const preceding_distance =
+    preceding_distance_exponential_ascending_closed(i, orderby_begin, row_delta);
+  return i - preceding_distance + 1;
+}
+
 template <typename OrderbyType>
 __device__ size_type following_zero_distance_ascending(
   size_type row,
@@ -722,11 +789,7 @@ __launch_bounds__(block_size) CUDF_KERNEL
     } else {
       auto const group_end =
         row + following_zero_distance_ascending(row, num_rows, orderby_begin) + 1;
-      auto const start = [&]() {
-        auto const preceding_distance =
-          preceding_distance_exponential_ascending_closed(row, orderby_begin, preceding_delta);
-        return row - preceding_distance + 1;
-      }();
+      auto const start = preceding_start_hint_ascending_closed(row, orderby_begin, preceding_delta);
       auto const previous_start = [&]() {
         if (row == 0) { return size_type{0}; }
 
