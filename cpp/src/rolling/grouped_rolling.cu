@@ -33,6 +33,10 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cub/block/block_load.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
+#include <cub/block/block_store.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cuda/functional>
 #include <cuda/std/algorithm>
@@ -45,6 +49,8 @@
 #include <thrust/iterator/transform_iterator.h>
 #include <thrust/iterator/transform_output_iterator.h>
 #include <thrust/scan.h>
+
+#include <vector>
 
 namespace cudf {
 
@@ -127,6 +133,108 @@ struct group_bound {
   size_type start;
   size_type end;
 };
+
+template <typename InputType, typename OutputType, int block_size, int items_per_thread>
+CUDF_KERNEL void sorted_int32_grouped_trailing_sum_tiled_scan_kernel(
+  InputType const* __restrict__ input,
+  group_bound const* __restrict__ group_bounds,
+  size_type const* __restrict__ group_tile_offsets,
+  OutputType* __restrict__ output,
+  size_type num_groups,
+  size_type preceding_window)
+{
+  using BlockLoad   = cub::BlockLoad<InputType,
+                                   block_size,
+                                   items_per_thread,
+                                   cub::BLOCK_LOAD_WARP_TRANSPOSE>;
+  using BlockReduce = cub::BlockReduce<OutputType, block_size>;
+  using BlockScan   = cub::BlockScan<OutputType, block_size>;
+  using BlockStore  = cub::BlockStore<OutputType,
+                                     block_size,
+                                     items_per_thread,
+                                     cub::BLOCK_STORE_WARP_TRANSPOSE>;
+
+  __shared__ union {
+    typename BlockLoad::TempStorage load;
+    typename BlockReduce::TempStorage reduce;
+    typename BlockScan::TempStorage scan;
+    typename BlockStore::TempStorage store;
+  } temp_storage;
+
+  auto const block_tile = static_cast<size_type>(blockIdx.x);
+
+  size_type lo{0};
+  size_type hi = num_groups;
+  while (lo + 1 < hi) {
+    auto const mid = lo + (hi - lo) / 2;
+    if (group_tile_offsets[mid] <= block_tile) {
+      lo = mid;
+    } else {
+      hi = mid;
+    }
+  }
+
+  auto const bounds         = group_bounds[lo];
+  auto constexpr tile_size  = block_size * items_per_thread;
+  auto const block_in_group = block_tile - group_tile_offsets[lo];
+  auto const tile_start     = bounds.start + block_in_group * tile_size;
+  if (tile_start >= bounds.end) { return; }
+
+  auto const valid_items =
+    static_cast<int>(cuda::std::min(static_cast<size_type>(tile_size), bounds.end - tile_start));
+  auto const group_relative_start = tile_start - bounds.start;
+  auto const carry_begin = tile_start - cuda::std::min(preceding_window, group_relative_start);
+
+  OutputType thread_carry{0};
+  for (auto idx = carry_begin + static_cast<size_type>(threadIdx.x); idx < tile_start;
+       idx += block_size) {
+    thread_carry += static_cast<OutputType>(input[idx]);
+  }
+  auto const carry = BlockReduce(temp_storage.reduce).Sum(thread_carry);
+  __syncthreads();
+
+  InputType add_items[items_per_thread];
+  InputType drop_items[items_per_thread];
+  BlockLoad(temp_storage.load).Load(input + tile_start, add_items, valid_items, InputType{0});
+  __syncthreads();
+
+  if (group_relative_start >= preceding_window) {
+    BlockLoad(temp_storage.load)
+      .Load(input + tile_start - preceding_window, drop_items, valid_items, InputType{0});
+    __syncthreads();
+  } else if (group_relative_start + valid_items <= preceding_window) {
+#pragma unroll
+    for (int item = 0; item < items_per_thread; ++item) {
+      drop_items[item] = InputType{0};
+    }
+  } else {
+#pragma unroll
+    for (int item = 0; item < items_per_thread; ++item) {
+      auto const row =
+        tile_start + static_cast<size_type>(threadIdx.x * items_per_thread + item);
+      drop_items[item] = row < bounds.end && row >= bounds.start + preceding_window
+                           ? input[row - preceding_window]
+                           : InputType{0};
+    }
+  }
+
+  OutputType scan_items[items_per_thread];
+#pragma unroll
+  for (int item = 0; item < items_per_thread; ++item) {
+    scan_items[item] = static_cast<OutputType>(add_items[item]) -
+                       static_cast<OutputType>(drop_items[item]);
+  }
+
+  BlockScan(temp_storage.scan).InclusiveSum(scan_items, scan_items);
+  __syncthreads();
+
+#pragma unroll
+  for (int item = 0; item < items_per_thread; ++item) {
+    scan_items[item] += carry;
+  }
+
+  BlockStore(temp_storage.store).Store(output + tile_start, scan_items, valid_items);
+}
 
 constexpr uint64_t grouped_delta_scan_sum_bias = uint64_t{1} << 62;
 
@@ -354,6 +462,59 @@ size_type compute_sorted_int32_group_bounds(column_view const& keys,
   return overflow.value(stream) ? size_type{0} : count;
 }
 
+void launch_sorted_int32_grouped_trailing_sum_tiled_scan(
+  column_view const& input,
+  rmm::device_uvector<group_bound> const& group_bounds,
+  size_type num_groups,
+  size_type preceding_window,
+  int64_t* output,
+  rmm::cuda_stream_view stream)
+{
+  auto constexpr block_size       = 256;
+  auto constexpr items_per_thread = 16;
+  auto constexpr tile_size        = block_size * items_per_thread;
+
+  std::vector<group_bound> h_group_bounds(num_groups);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(h_group_bounds.data(),
+                                group_bounds.data(),
+                                sizeof(group_bound) * h_group_bounds.size(),
+                                cudaMemcpyDeviceToHost,
+                                stream.value()));
+  stream.synchronize();
+
+  std::vector<size_type> h_group_tile_offsets(num_groups + 1);
+  h_group_tile_offsets[0] = 0;
+  for (size_type group = 0; group < num_groups; ++group) {
+    auto const group_size = h_group_bounds[group].end - h_group_bounds[group].start;
+    auto const num_tiles  = (group_size + tile_size - 1) / tile_size;
+    h_group_tile_offsets[group + 1] = h_group_tile_offsets[group] + num_tiles;
+  }
+  auto const total_tiles = h_group_tile_offsets.back();
+  if (total_tiles == 0) { return; }
+
+  auto group_tile_offsets = rmm::device_uvector<size_type>{
+    h_group_tile_offsets.size(), stream, cudf::get_current_device_resource_ref()};
+  CUDF_CUDA_TRY(cudaMemcpyAsync(group_tile_offsets.data(),
+                                h_group_tile_offsets.data(),
+                                sizeof(size_type) * h_group_tile_offsets.size(),
+                                cudaMemcpyHostToDevice,
+                                stream.value()));
+  stream.synchronize();
+
+  sorted_int32_grouped_trailing_sum_tiled_scan_kernel<int32_t,
+                                                      int64_t,
+                                                      block_size,
+                                                      items_per_thread>
+    <<<total_tiles, block_size, 0, stream.value()>>>(
+      input.begin<int32_t>(),
+      group_bounds.data(),
+      group_tile_offsets.data(),
+      output,
+      num_groups,
+      preceding_window);
+  CUDF_CHECK_CUDA(stream.value());
+}
+
 std::unique_ptr<column> grouped_global_prefix_sum(column_view const& input,
                                                   rmm::cuda_stream_view stream,
                                                   rmm::device_async_resource_ref mr)
@@ -497,18 +658,22 @@ std::unique_ptr<column> grouped_prefix_sum_sorted_int32_all_valid_window(
   output->set_null_count(0);
   if (input.is_empty()) { return output; }
 
-  if (preceding_window >= 4096) {
-    auto const output_view = output->mutable_view();
-    sorted_int32_grouped_delta_scan(
-      input, group_keys, preceding_window, output_view.data<int64_t>(), stream);
-    return output;
-  }
-
   constexpr size_type max_fast_groups = 4096;
   auto group_bounds =
     rmm::device_uvector<group_bound>{max_fast_groups, stream, cudf::get_current_device_resource_ref()};
   auto const num_groups  = compute_sorted_int32_group_bounds(group_keys, group_bounds, stream);
   auto const output_view = output->mutable_view();
+
+  if (preceding_window >= 4096) {
+    if (num_groups > 0) {
+      launch_sorted_int32_grouped_trailing_sum_tiled_scan(
+        input, group_bounds, num_groups, preceding_window, output_view.data<int64_t>(), stream);
+    } else {
+      sorted_int32_grouped_delta_scan(
+        input, group_keys, preceding_window, output_view.data<int64_t>(), stream);
+    }
+    return output;
+  }
 
   if (num_groups > 0) {
     sorted_int32_grouped_delta_scan(
