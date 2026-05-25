@@ -9,9 +9,13 @@
 #include "detail/rolling_udf.cuh"
 #include "detail/rolling_utils.cuh"
 
+#include <cudf/column/column_device_view.cuh>
+#include <cudf/column/column_factories.hpp>
+#include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/groupby/sort_helper.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/rolling.hpp>
 #include <cudf/rolling/range_window_bounds.hpp>
 #include <cudf/types.hpp>
@@ -24,10 +28,190 @@
 
 #include <cuda/functional>
 #include <cuda/std/functional>
+#include <cuda/std/type_traits>
+#include <thrust/iterator/transform_iterator.h>
+#include <thrust/scan.h>
 
 namespace cudf {
 
 namespace detail {
+
+namespace {
+
+template <typename OutputType, int block_size>
+__launch_bounds__(block_size) CUDF_KERNEL
+  void range_sum_from_prefix(size_type num_rows,
+                             OutputType const* __restrict__ prefix,
+                             size_type const* __restrict__ preceding,
+                             size_type const* __restrict__ following,
+                             mutable_column_device_view output,
+                             size_type min_periods,
+                             size_type* __restrict__ output_valid_count)
+{
+  thread_index_type i            = blockIdx.x * block_size + threadIdx.x;
+  thread_index_type const stride = block_size * gridDim.x;
+
+  size_type warp_valid_count{0};
+
+  auto active_threads = __ballot_sync(0xffff'ffffu, i < num_rows);
+  while (i < num_rows) {
+    auto const start = i - preceding[i] + 1;
+    auto const end   = i + following[i] + 1;
+    auto const count = end - start;
+
+    bool const output_is_valid = count >= min_periods;
+    if (output_is_valid) {
+      auto const prior = start > 0 ? prefix[start - 1] : OutputType{};
+      output.element<OutputType>(i) = prefix[end - 1] - prior;
+    }
+
+    cudf::bitmask_type const result_mask{__ballot_sync(active_threads, output_is_valid)};
+
+    if (0 == threadIdx.x % cudf::detail::warp_size) {
+      output.set_mask_word(cudf::word_index(i), result_mask);
+      warp_valid_count += __popc(result_mask);
+    }
+
+    i += stride;
+    active_threads = __ballot_sync(active_threads, i < num_rows);
+  }
+
+  auto const block_valid_count =
+    cudf::detail::single_lane_block_sum_reduce<block_size, 0>(warp_valid_count);
+
+  if (threadIdx.x == 0) { atomicAdd(output_valid_count, block_valid_count); }
+}
+
+template <typename OutputType, int block_size>
+__launch_bounds__(block_size) CUDF_KERNEL
+  void range_sum_from_prefix_all_valid(size_type num_rows,
+                                       OutputType const* __restrict__ prefix,
+                                       size_type const* __restrict__ preceding,
+                                       size_type const* __restrict__ following,
+                                       mutable_column_device_view output)
+{
+  thread_index_type i            = blockIdx.x * block_size + threadIdx.x;
+  thread_index_type const stride = block_size * gridDim.x;
+
+  auto active_threads = __ballot_sync(0xffff'ffffu, i < num_rows);
+  while (i < num_rows) {
+    auto const start = i - preceding[i] + 1;
+    auto const end   = i + following[i] + 1;
+    auto const prior = start > 0 ? prefix[start - 1] : OutputType{};
+    output.element<OutputType>(i) = prefix[end - 1] - prior;
+
+    if (0 == threadIdx.x % cudf::detail::warp_size) {
+      output.set_mask_word(cudf::word_index(i), active_threads);
+    }
+
+    i += stride;
+    active_threads = __ballot_sync(active_threads, i < num_rows);
+  }
+}
+
+struct range_sum_prefix_dispatcher {
+  template <typename InputType>
+  std::unique_ptr<column> operator()(column_view const& input,
+                                     column_view const& preceding,
+                                     column_view const& following,
+                                     size_type min_periods,
+                                     bool current_row_always_in_window,
+                                     rmm::cuda_stream_view stream,
+                                     rmm::device_async_resource_ref mr) const
+  {
+    if constexpr (!cudf::detail::is_valid_aggregation<InputType, aggregation::SUM>() ||
+                  cuda::std::is_void_v<target_type_t<InputType, aggregation::SUM>> ||
+                  !cudf::is_fixed_width<InputType>()) {
+      return nullptr;
+    } else {
+      using ResultType       = target_type_t<InputType, aggregation::SUM>;
+      using InputDeviceType  = device_storage_type_t<InputType>;
+      using ResultDeviceType = device_storage_type_t<ResultType>;
+
+      auto const result_type = cudf::is_fixed_point<InputType>()
+                                 ? data_type{type_to_id<ResultType>(), input.type().scale()}
+                                 : data_type{type_to_id<ResultType>()};
+
+      auto prefix =
+        make_fixed_width_column(result_type, input.size(), mask_state::UNALLOCATED, stream, mr);
+      auto const output_is_always_valid = current_row_always_in_window && min_periods <= 1;
+      auto output                       = make_fixed_width_column(
+        result_type,
+        input.size(),
+        mask_state::UNINITIALIZED,
+        stream,
+        mr);
+
+      auto d_input = column_device_view::create(input, stream);
+      auto const input_begin =
+        thrust::make_transform_iterator(d_input->begin<InputDeviceType>(),
+                                        [] __device__(InputDeviceType value) -> ResultDeviceType {
+                                          return static_cast<ResultDeviceType>(value);
+                                        });
+
+      thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                             input_begin,
+                             input_begin + input.size(),
+                             prefix->mutable_view().begin<ResultDeviceType>());
+
+      auto d_output = mutable_column_device_view::create(output->mutable_view(), stream);
+      auto constexpr block_size = 256;
+      auto const grid           = cudf::detail::grid_1d(input.size(), block_size);
+      if (output_is_always_valid) {
+        range_sum_from_prefix_all_valid<ResultDeviceType, block_size>
+          <<<grid.num_blocks, block_size, 0, stream.value()>>>(
+            input.size(),
+            prefix->view().begin<ResultDeviceType>(),
+            preceding.begin<size_type>(),
+            following.begin<size_type>(),
+            *d_output);
+        CUDF_CHECK_CUDA(stream.value());
+        output->set_null_count(0);
+        return output;
+      }
+
+      auto d_valid_count =
+        cudf::detail::device_scalar<size_type>{0, stream, cudf::get_current_device_resource_ref()};
+
+      range_sum_from_prefix<ResultDeviceType, block_size>
+        <<<grid.num_blocks, block_size, 0, stream.value()>>>(input.size(),
+                                                             prefix->view().begin<ResultDeviceType>(),
+                                                             preceding.begin<size_type>(),
+                                                             following.begin<size_type>(),
+                                                             *d_output,
+                                                             min_periods,
+                                                             d_valid_count.data());
+      CUDF_CHECK_CUDA(stream.value());
+
+      auto const valid_count = d_valid_count.value(stream);
+      output->set_null_count(output->size() - valid_count);
+      return output;
+    }
+  }
+};
+
+std::unique_ptr<column> try_range_sum_prefix_rolling(column_view const& input,
+                                                     column_view const& preceding,
+                                                     column_view const& following,
+                                                     size_type min_periods,
+                                                     bool current_row_always_in_window,
+                                                     rolling_aggregation const& aggr,
+                                                     rmm::cuda_stream_view stream,
+                                                     rmm::device_async_resource_ref mr)
+{
+  if (aggr.kind != aggregation::SUM || input.has_nulls()) { return nullptr; }
+  return cudf::type_dispatcher(input.type(),
+                               range_sum_prefix_dispatcher{},
+                               input,
+                               preceding,
+                               following,
+                               min_periods,
+                               current_row_always_in_window,
+                               stream,
+                               mr);
+}
+
+}  // namespace
 
 std::unique_ptr<column> grouped_rolling_window(table_view const& group_keys,
                                                column_view const& input,
@@ -264,6 +448,7 @@ std::unique_ptr<table> grouped_range_rolling_window(table_view const& group_keys
                        cudf::get_current_device_resource_ref());
   auto const& preceding_view = preceding_column->view();
   auto const& following_view = following_column->view();
+  auto const current_row_always_in_window = !std::holds_alternative<bounded_open>(preceding);
   std::transform(
     requests.begin(), requests.end(), std::back_inserter(results), [&](rolling_request const& req) {
       if (can_optimize_unbounded_window(std::holds_alternative<unbounded>(preceding),
@@ -271,6 +456,15 @@ std::unique_ptr<table> grouped_range_rolling_window(table_view const& group_keys
                                         req.min_periods,
                                         *req.aggregation)) {
         return optimized_unbounded_window(group_keys, req.values, *req.aggregation, stream, mr);
+      } else if (auto result = try_range_sum_prefix_rolling(req.values,
+                                                            preceding_view,
+                                                            following_view,
+                                                            req.min_periods,
+                                                            current_row_always_in_window,
+                                                            *req.aggregation,
+                                                            stream,
+                                                            mr)) {
+        return result;
       } else {
         return detail::rolling_window(req.values,
                                       preceding_view,
@@ -441,6 +635,17 @@ std::unique_ptr<column> grouped_range_rolling_window(table_view const& group_key
                                 cudf::get_current_device_resource_ref());
     }
   }();
+
+  if (auto result = try_range_sum_prefix_rolling(input,
+                                                 preceding_column->view(),
+                                                 following_column->view(),
+                                                 min_periods,
+                                                 true,
+                                                 aggr,
+                                                 stream,
+                                                 mr)) {
+    return result;
+  }
 
   return detail::rolling_window(
     input, preceding_column->view(), following_column->view(), min_periods, aggr, stream, mr);
