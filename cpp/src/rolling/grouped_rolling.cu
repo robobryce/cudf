@@ -686,36 +686,20 @@ __device__ size_type preceding_start_hint_ascending_closed(
     if (delta_ms >= 0) {
       auto const hint = static_cast<size_type>(
         cuda::std::min(static_cast<int64_t>(i), static_cast<int64_t>(delta_ms / 1000)));
-      auto const candidate        = i - hint;
-      auto constexpr linear_limit = size_type{8};
+      auto const candidate = i - hint;
 
       if (less(orderby_begin[candidate], offset_value)) {
-        size_type start{candidate + 1};
-        size_type steps{0};
-        while (start < i && less(orderby_begin[start], offset_value) && steps < linear_limit) {
-          ++start;
-          ++steps;
-        }
-
-        auto const lower = thrust::lower_bound(
-          thrust::seq, orderby_begin + start, orderby_begin + i + 1, offset_value, less);
-        return cuda::std::distance(orderby_begin, lower);
+        auto const start = thrust::lower_bound(
+          thrust::seq, orderby_begin + candidate + 1, orderby_begin + i + 1, offset_value, less);
+        return cuda::std::distance(orderby_begin, start);
       }
-
-      size_type start{candidate};
-      size_type steps{0};
-      while (start > 0 && !less(orderby_begin[start - 1], offset_value) && steps < linear_limit) {
-        --start;
-        ++steps;
-      }
-      if (start == 0 || less(orderby_begin[start - 1], offset_value)) { return start; }
 
       size_type lo{0};
-      size_type hi{start + 1};
+      size_type hi{candidate + 1};
       size_type step{1};
 
-      while (step <= start) {
-        auto const probe = start - step;
+      while (step <= candidate) {
+        auto const probe = candidate - step;
         if (less(orderby_begin[probe], offset_value)) {
           lo = probe + 1;
           break;
@@ -723,7 +707,7 @@ __device__ size_type preceding_start_hint_ascending_closed(
 
         hi = probe + 1;
         if (probe == 0) { break; }
-        step = step > (start / 2) ? start + 1 : step * 2;
+        step = step > (candidate / 2) ? candidate + 1 : step * 2;
       }
 
       auto const lower =
