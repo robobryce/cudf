@@ -207,6 +207,89 @@ __device__ size_type preceding_distance_exponential(
   }
 }
 
+template <typename OrderbyType, typename DeltaType>
+__device__ size_type preceding_distance_exponential_ascending_closed(
+  size_type i,
+  typename column_device_view::const_iterator<OrderbyType> orderby_begin,
+  DeltaType const* __restrict__ row_delta)
+{
+  auto const [offset_value, _] =
+    rolling::saturating<cuda::std::minus<>>{}(orderby_begin[i], *row_delta);
+  rolling::less<OrderbyType> less{};
+
+  size_type lo{0};
+  size_type hi{i + 1};
+  size_type step{1};
+
+  while (step <= i) {
+    auto const probe = i - step;
+    if (less(orderby_begin[probe], offset_value)) {
+      lo = probe + 1;
+      break;
+    }
+
+    hi = probe + 1;
+    if (probe == 0) { break; }
+    step = step > (i / 2) ? i + 1 : step * 2;
+  }
+
+  return 1 + cuda::std::distance(
+               thrust::lower_bound(thrust::seq, orderby_begin + lo, orderby_begin + hi, offset_value, less),
+               orderby_begin + i);
+}
+
+template <typename OrderbyType>
+__device__ size_type following_zero_distance_ascending(
+  size_type row,
+  size_type num_rows,
+  typename column_device_view::const_iterator<OrderbyType> orderby_begin)
+{
+  if (row + 1 >= num_rows || !(orderby_begin[row + 1] == orderby_begin[row])) {
+    return size_type{0};
+  }
+
+  auto const upper =
+    thrust::upper_bound(thrust::seq,
+                        orderby_begin + row + 1,
+                        orderby_begin + num_rows,
+                        orderby_begin[row],
+                        rolling::less<OrderbyType>{});
+  return cuda::std::distance(orderby_begin + row + 1, upper);
+}
+
+template <typename OrderbyType, typename DeltaType, typename OutputType, int block_size>
+__launch_bounds__(block_size) CUDF_KERNEL
+  void range_sum_from_orderby_prefix_asc_zero_all_valid(
+    size_type num_rows,
+    OutputType const* __restrict__ prefix,
+    typename column_device_view::const_iterator<OrderbyType> orderby_begin,
+    DeltaType const* __restrict__ preceding_delta,
+    mutable_column_device_view output)
+{
+  thread_index_type i            = blockIdx.x * block_size + threadIdx.x;
+  thread_index_type const stride = block_size * gridDim.x;
+
+  auto active_threads = __ballot_sync(0xffff'ffffu, i < num_rows);
+  while (i < num_rows) {
+    auto const row = static_cast<size_type>(i);
+    auto const preceding_distance =
+      preceding_distance_exponential_ascending_closed(row, orderby_begin, preceding_delta);
+    auto const following_distance =
+      following_zero_distance_ascending(row, num_rows, orderby_begin);
+    auto const start = row - preceding_distance + 1;
+    auto const end   = row + following_distance + 1;
+    auto const prior = start > 0 ? prefix[start - 1] : OutputType{};
+    output.element<OutputType>(row) = prefix[end - 1] - prior;
+
+    if (0 == threadIdx.x % cudf::detail::warp_size) {
+      output.set_mask_word(cudf::word_index(row), active_threads);
+    }
+
+    i += stride;
+    active_threads = __ballot_sync(active_threads, i < num_rows);
+  }
+}
+
 template <typename OrderbyType, typename DeltaType, typename OutputType, int block_size>
 __launch_bounds__(block_size) CUDF_KERNEL void range_sum_from_orderby_prefix_exp_all_valid(
   size_type num_rows,
@@ -393,16 +476,45 @@ struct direct_range_sum_orderby_dispatcher {
       auto d_output  = mutable_column_device_view::create(output->mutable_view(), stream);
       auto constexpr block_size = 256;
       auto const grid           = cudf::detail::grid_1d(input.size(), block_size);
-      range_sum_from_orderby_prefix_exp_all_valid<OrderbyType, RangeDeviceType, ResultDeviceType, block_size>
-        <<<grid.num_blocks, block_size, 0, stream.value()>>>(
-          input.size(),
-          prefix->view().begin<ResultDeviceType>(),
-          d_orderby->begin<OrderbyType>(),
-          static_cast<RangeScalarType const&>(preceding.range_scalar()).data(),
-          static_cast<RangeScalarType const&>(following.range_scalar()).data(),
-          sort_order,
-          following_is_zero,
-          *d_output);
+      if constexpr (!cuda::std::is_floating_point_v<OrderbyType>) {
+        if (sort_order == order::ASCENDING && following_is_zero) {
+          range_sum_from_orderby_prefix_asc_zero_all_valid<OrderbyType,
+                                                           RangeDeviceType,
+                                                           ResultDeviceType,
+                                                           block_size>
+            <<<grid.num_blocks, block_size, 0, stream.value()>>>(
+              input.size(),
+              prefix->view().begin<ResultDeviceType>(),
+              d_orderby->begin<OrderbyType>(),
+              static_cast<RangeScalarType const&>(preceding.range_scalar()).data(),
+              *d_output);
+        } else {
+          range_sum_from_orderby_prefix_exp_all_valid<OrderbyType,
+                                                      RangeDeviceType,
+                                                      ResultDeviceType,
+                                                      block_size>
+            <<<grid.num_blocks, block_size, 0, stream.value()>>>(
+              input.size(),
+              prefix->view().begin<ResultDeviceType>(),
+              d_orderby->begin<OrderbyType>(),
+              static_cast<RangeScalarType const&>(preceding.range_scalar()).data(),
+              static_cast<RangeScalarType const&>(following.range_scalar()).data(),
+              sort_order,
+              following_is_zero,
+              *d_output);
+        }
+      } else {
+        range_sum_from_orderby_prefix_exp_all_valid<OrderbyType, RangeDeviceType, ResultDeviceType, block_size>
+          <<<grid.num_blocks, block_size, 0, stream.value()>>>(
+            input.size(),
+            prefix->view().begin<ResultDeviceType>(),
+            d_orderby->begin<OrderbyType>(),
+            static_cast<RangeScalarType const&>(preceding.range_scalar()).data(),
+            static_cast<RangeScalarType const&>(following.range_scalar()).data(),
+            sort_order,
+            following_is_zero,
+            *d_output);
+      }
       CUDF_CHECK_CUDA(stream.value());
 
       output->set_null_count(0);
