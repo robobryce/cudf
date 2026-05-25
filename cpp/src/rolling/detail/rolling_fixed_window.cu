@@ -18,6 +18,10 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cub/block/block_load.cuh>
+#include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
+#include <cub/block/block_store.cuh>
 #include <cuda/std/algorithm>
 #include <cuda/std/functional>
 #include <thrust/scan.h>
@@ -57,6 +61,89 @@ CUDF_KERNEL void fixed_sum_difference_kernel(OutputType const* __restrict__ pref
   }
 }
 
+template <typename InputType, typename OutputType, int block_size, int items_per_thread>
+CUDF_KERNEL void fixed_trailing_sum_tiled_scan_kernel(InputType const* __restrict__ input,
+                                                      OutputType* __restrict__ output,
+                                                      size_type num_rows,
+                                                      size_type preceding_window)
+{
+  using BlockLoad   = cub::BlockLoad<InputType,
+                                   block_size,
+                                   items_per_thread,
+                                   cub::BLOCK_LOAD_WARP_TRANSPOSE>;
+  using BlockReduce = cub::BlockReduce<OutputType, block_size>;
+  using BlockScan   = cub::BlockScan<OutputType, block_size>;
+  using BlockStore  = cub::BlockStore<OutputType,
+                                     block_size,
+                                     items_per_thread,
+                                     cub::BLOCK_STORE_WARP_TRANSPOSE>;
+
+  __shared__ union {
+    typename BlockLoad::TempStorage load;
+    typename BlockReduce::TempStorage reduce;
+    typename BlockScan::TempStorage scan;
+    typename BlockStore::TempStorage store;
+  } temp_storage;
+
+  auto constexpr tile_size = block_size * items_per_thread;
+  auto const tile_start    = static_cast<size_type>(blockIdx.x) * tile_size;
+  if (tile_start >= num_rows) { return; }
+
+  auto const valid_items =
+    static_cast<int>(cuda::std::min(static_cast<size_type>(tile_size), num_rows - tile_start));
+
+  auto const carry_begin =
+    tile_start > preceding_window ? tile_start - preceding_window : size_type{0};
+  OutputType thread_carry{0};
+  for (auto idx = carry_begin + static_cast<size_type>(threadIdx.x); idx < tile_start;
+       idx += block_size) {
+    thread_carry += static_cast<OutputType>(input[idx]);
+  }
+  auto const carry = BlockReduce(temp_storage.reduce).Sum(thread_carry);
+  __syncthreads();
+
+  InputType add_items[items_per_thread];
+  InputType drop_items[items_per_thread];
+  BlockLoad(temp_storage.load).Load(input + tile_start, add_items, valid_items, InputType{0});
+  __syncthreads();
+
+  if (tile_start >= preceding_window) {
+    BlockLoad(temp_storage.load)
+      .Load(input + tile_start - preceding_window, drop_items, valid_items, InputType{0});
+    __syncthreads();
+  } else if (tile_start + valid_items <= preceding_window) {
+#pragma unroll
+    for (int item = 0; item < items_per_thread; ++item) {
+      drop_items[item] = InputType{0};
+    }
+  } else {
+#pragma unroll
+    for (int item = 0; item < items_per_thread; ++item) {
+      auto const row =
+        tile_start + static_cast<size_type>(threadIdx.x * items_per_thread + item);
+      drop_items[item] =
+        row < num_rows && row >= preceding_window ? input[row - preceding_window] : InputType{0};
+    }
+  }
+
+  OutputType scan_items[items_per_thread];
+#pragma unroll
+  for (int item = 0; item < items_per_thread; ++item) {
+    scan_items[item] = static_cast<OutputType>(add_items[item]) -
+                       static_cast<OutputType>(drop_items[item]);
+  }
+
+  BlockScan(temp_storage.scan).InclusiveSum(scan_items, scan_items);
+  __syncthreads();
+
+#pragma unroll
+  for (int item = 0; item < items_per_thread; ++item) {
+    scan_items[item] += carry;
+  }
+
+  BlockStore(temp_storage.store).Store(output + tile_start, scan_items, valid_items);
+}
+
 template <typename InputType>
 std::unique_ptr<column> fixed_trailing_sum_scan_window(column_view const& input,
                                                        size_type preceding_window,
@@ -72,6 +159,22 @@ std::unique_ptr<column> fixed_trailing_sum_scan_window(column_view const& input,
                             mask_state::UNINITIALIZED,
                             stream,
                             mr);
+
+  auto constexpr block_size       = 256;
+  auto constexpr items_per_thread = 16;
+  auto constexpr tile_size        = block_size * items_per_thread;
+  if (preceding_window >= 1024 && input.size() >= tile_size * 4) {
+    auto const grid =
+      cudf::detail::grid_1d(input.size(), static_cast<size_type>(tile_size));
+    fixed_trailing_sum_tiled_scan_kernel<InputStorage, OutputType, block_size, items_per_thread>
+      <<<grid.num_blocks, block_size, 0, stream.value()>>>(
+        input.begin<InputStorage>(),
+        output->mutable_view().begin<OutputType>(),
+        input.size(),
+        preceding_window);
+    CUDF_CHECK_CUDA(stream.value());
+    return output;
+  }
 
   auto input_begin = input.begin<InputStorage>();
   auto delta_begin = cudf::detail::make_counting_transform_iterator(

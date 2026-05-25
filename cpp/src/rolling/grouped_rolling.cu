@@ -43,6 +43,7 @@
 #include <thrust/count.h>
 #include <thrust/iterator/counting_iterator.h>
 #include <thrust/iterator/transform_iterator.h>
+#include <thrust/iterator/transform_output_iterator.h>
 #include <thrust/scan.h>
 
 namespace cudf {
@@ -126,6 +127,97 @@ struct group_bound {
   size_type start;
   size_type end;
 };
+
+constexpr uint64_t grouped_delta_scan_sum_bias = uint64_t{1} << 62;
+
+__host__ __device__ uint64_t pack_grouped_delta_scan_state(int64_t sum,
+                                                           bool contains_segment_start)
+{
+  auto const biased_sum =
+    static_cast<uint64_t>(sum + static_cast<int64_t>(grouped_delta_scan_sum_bias));
+  return (biased_sum << 1) | static_cast<uint64_t>(contains_segment_start);
+}
+
+__host__ __device__ int64_t unpack_grouped_delta_scan_sum(uint64_t state)
+{
+  return static_cast<int64_t>(state >> 1) -
+         static_cast<int64_t>(grouped_delta_scan_sum_bias);
+}
+
+__host__ __device__ bool unpack_grouped_delta_scan_flag(uint64_t state)
+{
+  return (state & uint64_t{1}) != uint64_t{0};
+}
+
+struct sorted_int32_grouped_delta_sum {
+  int32_t const* input;
+  int32_t const* keys;
+  size_type preceding_window;
+
+  __device__ uint64_t operator()(size_type i) const
+  {
+    auto const key    = keys[i];
+    auto const addend = static_cast<int64_t>(input[i]);
+    auto const drop =
+      i >= preceding_window && key == keys[i - preceding_window]
+        ? static_cast<int64_t>(input[i - preceding_window])
+        : int64_t{0};
+    return pack_grouped_delta_scan_state(addend - drop, i == 0 || key != keys[i - 1]);
+  }
+};
+
+struct grouped_delta_scan_op {
+  __host__ __device__ uint64_t operator()(uint64_t left, uint64_t right) const
+  {
+    auto const right_contains_segment_start = unpack_grouped_delta_scan_flag(right);
+    auto const sum = right_contains_segment_start
+                       ? unpack_grouped_delta_scan_sum(right)
+                       : unpack_grouped_delta_scan_sum(left) + unpack_grouped_delta_scan_sum(right);
+    return pack_grouped_delta_scan_state(
+      sum, unpack_grouped_delta_scan_flag(left) || right_contains_segment_start);
+  }
+};
+
+struct grouped_delta_scan_output {
+  __host__ __device__ int64_t operator()(uint64_t state) const
+  {
+    return unpack_grouped_delta_scan_sum(state);
+  }
+};
+
+void sorted_int32_grouped_delta_scan(column_view const& input,
+                                     column_view const& group_keys,
+                                     size_type preceding_window,
+                                     int64_t* output,
+                                     rmm::cuda_stream_view stream)
+{
+  auto const state_begin = cudf::detail::make_counting_transform_iterator(
+    size_type{0},
+    sorted_int32_grouped_delta_sum{
+      input.begin<int32_t>(), group_keys.begin<int32_t>(), preceding_window});
+  auto const output_begin =
+    thrust::make_transform_output_iterator(output, grouped_delta_scan_output{});
+
+  void* temp_storage             = nullptr;
+  std::size_t temp_storage_bytes = 0;
+  CUDF_CUDA_TRY(cub::DeviceScan::InclusiveScan(temp_storage,
+                                              temp_storage_bytes,
+                                              state_begin,
+                                              output_begin,
+                                              grouped_delta_scan_op{},
+                                              input.size(),
+                                              stream.value()));
+
+  auto temp =
+    rmm::device_buffer{temp_storage_bytes, stream, cudf::get_current_device_resource_ref()};
+  CUDF_CUDA_TRY(cub::DeviceScan::InclusiveScan(temp.data(),
+                                              temp_storage_bytes,
+                                              state_begin,
+                                              output_begin,
+                                              grouped_delta_scan_op{},
+                                              input.size(),
+                                              stream.value()));
+}
 
 template <int block_size>
 CUDF_KERNEL void grouped_prefix_sum_rolling_all_valid_bounds_kernel(
@@ -407,26 +499,8 @@ std::unique_ptr<column> grouped_prefix_sum_sorted_int32_all_valid_window(
 
   if (preceding_window >= 4096) {
     auto const output_view = output->mutable_view();
-    auto const input_begin = input.begin<int32_t>();
-    auto const keys_begin  = group_keys.begin<int32_t>();
-    auto const delta_begin = cudf::detail::make_counting_transform_iterator(
-      size_type{0}, [input_begin, keys_begin, preceding_window] __device__(size_type i) -> int64_t {
-        auto const addend = static_cast<int64_t>(input_begin[i]);
-        auto const drop =
-          i >= preceding_window && keys_begin[i] == keys_begin[i - preceding_window]
-            ? static_cast<int64_t>(input_begin[i - preceding_window])
-            : int64_t{0};
-        return addend - drop;
-      });
-
-    thrust::inclusive_scan_by_key(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      keys_begin,
-      keys_begin + input.size(),
-      delta_begin,
-      output_view.begin<int64_t>(),
-      cuda::std::equal_to<int32_t>{},
-      cuda::std::plus<int64_t>{});
+    sorted_int32_grouped_delta_scan(
+      input, group_keys, preceding_window, output_view.data<int64_t>(), stream);
     return output;
   }
 
@@ -437,26 +511,8 @@ std::unique_ptr<column> grouped_prefix_sum_sorted_int32_all_valid_window(
   auto const output_view = output->mutable_view();
 
   if (num_groups > 0) {
-    auto const input_begin = input.begin<int32_t>();
-    auto const keys_begin  = group_keys.begin<int32_t>();
-    auto const delta_begin = cudf::detail::make_counting_transform_iterator(
-      size_type{0}, [input_begin, keys_begin, preceding_window] __device__(size_type i) -> int64_t {
-        auto const addend = static_cast<int64_t>(input_begin[i]);
-        auto const drop =
-          i >= preceding_window && keys_begin[i] == keys_begin[i - preceding_window]
-            ? static_cast<int64_t>(input_begin[i - preceding_window])
-            : int64_t{0};
-        return addend - drop;
-      });
-
-    thrust::inclusive_scan_by_key(
-      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-      keys_begin,
-      keys_begin + input.size(),
-      delta_begin,
-      output_view.begin<int64_t>(),
-      cuda::std::equal_to<int32_t>{},
-      cuda::std::plus<int64_t>{});
+    sorted_int32_grouped_delta_scan(
+      input, group_keys, preceding_window, output_view.data<int64_t>(), stream);
     return output;
   }
 
