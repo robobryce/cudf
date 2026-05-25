@@ -156,6 +156,104 @@ __launch_bounds__(block_size) CUDF_KERNEL void range_sum_from_orderby_prefix_all
   }
 }
 
+template <typename OrderbyType, typename DeltaType, typename WindowType>
+__device__ size_type preceding_distance_exponential(
+  size_type i,
+  typename column_device_view::const_iterator<OrderbyType> orderby_begin,
+  DeltaType const* __restrict__ row_delta,
+  order sort_order)
+{
+  using saturating_sub = rolling::saturating<cuda::std::minus<>>;
+  using saturating_add = rolling::saturating<cuda::std::plus<>>;
+
+  auto const offset_value_did_overflow =
+    [subtract = sort_order == order::ASCENDING, delta = *row_delta, row_value = orderby_begin[i]]() {
+      return subtract ? saturating_sub{}(row_value, delta) : saturating_add{}(row_value, delta);
+    }();
+  OrderbyType const offset_value = cuda::std::get<0>(offset_value_did_overflow);
+  bool const did_overflow        = cuda::std::get<1>(offset_value_did_overflow);
+
+  auto const distance = [&](auto&& cmp) {
+    size_type lo{0};
+    size_type hi{i + 1};
+    size_type step{1};
+
+    while (step <= i) {
+      auto const probe = i - step;
+      if (cmp(orderby_begin[probe], offset_value)) {
+        lo = probe + 1;
+        break;
+      }
+
+      hi = probe + 1;
+      if (probe == 0) { break; }
+      step = step > (i / 2) ? i + 1 : step * 2;
+    }
+
+    return 1 + cuda::std::distance(
+                 thrust::lower_bound(
+                   thrust::seq, orderby_begin + lo, orderby_begin + hi, offset_value, cmp),
+                 orderby_begin + i);
+  };
+
+  if (did_overflow) {
+    if (*row_delta > DeltaType{0}) {
+      return distance(rolling::comparator_t<OrderbyType, bounded_closed>{sort_order});
+    } else {
+      return distance(rolling::comparator_t<OrderbyType, bounded_open>{sort_order});
+    }
+  } else {
+    return distance(rolling::comparator_t<OrderbyType, WindowType>{sort_order});
+  }
+}
+
+template <typename OrderbyType, typename DeltaType, typename OutputType, int block_size>
+__launch_bounds__(block_size) CUDF_KERNEL void range_sum_from_orderby_prefix_exp_all_valid(
+  size_type num_rows,
+  OutputType const* __restrict__ prefix,
+  typename column_device_view::const_iterator<OrderbyType> orderby_begin,
+  DeltaType const* __restrict__ preceding_delta,
+  DeltaType const* __restrict__ following_delta,
+  order sort_order,
+  bool following_is_zero,
+  mutable_column_device_view output)
+{
+  thread_index_type i            = blockIdx.x * block_size + threadIdx.x;
+  thread_index_type const stride = block_size * gridDim.x;
+  auto const groups              = rolling::ungrouped{num_rows};
+  auto const following =
+    rolling::bounded_distance_functor<rolling::ungrouped, OrderbyType, DeltaType, bounded_closed>{
+      groups, rolling::direction::FOLLOWING, sort_order, orderby_begin, following_delta};
+
+  auto active_threads = __ballot_sync(0xffff'ffffu, i < num_rows);
+  while (i < num_rows) {
+    auto const row = static_cast<size_type>(i);
+    auto const following_distance = [&]() {
+      if constexpr (!cuda::std::is_floating_point_v<OrderbyType>) {
+        if (following_is_zero &&
+            (row + 1 >= num_rows || !(orderby_begin[row + 1] == orderby_begin[row]))) {
+          return size_type{0};
+        }
+      }
+      return following(row);
+    }();
+    auto const preceding_distance =
+      preceding_distance_exponential<OrderbyType, DeltaType, bounded_closed>(
+        row, orderby_begin, preceding_delta, sort_order);
+    auto const start = row - preceding_distance + 1;
+    auto const end   = row + following_distance + 1;
+    auto const prior = start > 0 ? prefix[start - 1] : OutputType{};
+    output.element<OutputType>(row) = prefix[end - 1] - prior;
+
+    if (0 == threadIdx.x % cudf::detail::warp_size) {
+      output.set_mask_word(cudf::word_index(row), active_threads);
+    }
+
+    i += stride;
+    active_threads = __ballot_sync(active_threads, i < num_rows);
+  }
+}
+
 struct range_sum_prefix_dispatcher {
   template <typename InputType>
   std::unique_ptr<column> operator()(column_view const& input,
@@ -295,7 +393,7 @@ struct direct_range_sum_orderby_dispatcher {
       auto d_output  = mutable_column_device_view::create(output->mutable_view(), stream);
       auto constexpr block_size = 256;
       auto const grid           = cudf::detail::grid_1d(input.size(), block_size);
-      range_sum_from_orderby_prefix_all_valid<OrderbyType, RangeDeviceType, ResultDeviceType, block_size>
+      range_sum_from_orderby_prefix_exp_all_valid<OrderbyType, RangeDeviceType, ResultDeviceType, block_size>
         <<<grid.num_blocks, block_size, 0, stream.value()>>>(
           input.size(),
           prefix->view().begin<ResultDeviceType>(),
