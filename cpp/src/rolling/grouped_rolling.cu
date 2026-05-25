@@ -729,9 +729,15 @@ __launch_bounds__(block_size) CUDF_KERNEL
       }();
       auto const previous_start = [&]() {
         if (row == 0) { return size_type{0}; }
-        auto const preceding_distance =
-          preceding_distance_exponential_ascending_closed(row - 1, orderby_begin, preceding_delta);
-        return row - preceding_distance;
+
+        auto const [previous_offset, _] =
+          rolling::saturating<cuda::std::minus<>>{}(orderby_begin[row - 1], *preceding_delta);
+        rolling::less<OrderbyType> less{};
+        auto previous = start;
+        while (previous > 0 && !less(orderby_begin[previous - 1], previous_offset)) {
+          --previous;
+        }
+        return previous;
       }();
 
       output_delta[row] =
