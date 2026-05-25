@@ -58,6 +58,41 @@ CUDF_KERNEL void fixed_sum_difference_kernel(OutputType const* __restrict__ pref
 }
 
 template <typename InputType>
+std::unique_ptr<column> fixed_trailing_sum_scan_window(column_view const& input,
+                                                       size_type preceding_window,
+                                                       rmm::cuda_stream_view stream,
+                                                       rmm::device_async_resource_ref mr)
+{
+  using InputStorage = device_storage_type_t<InputType>;
+  using OutputType   = device_storage_type_t<target_type_t<InputType, aggregation::SUM>>;
+
+  auto output =
+    make_fixed_width_column(data_type{type_to_id<target_type_t<InputType, aggregation::SUM>>()},
+                            input.size(),
+                            mask_state::UNINITIALIZED,
+                            stream,
+                            mr);
+
+  auto input_begin = input.begin<InputStorage>();
+  auto delta_begin = cudf::detail::make_counting_transform_iterator(
+    size_type{0}, [input_begin, preceding_window] __device__(size_type i) -> OutputType {
+      auto const addend = static_cast<OutputType>(input_begin[i]);
+      auto const drop =
+        i >= preceding_window ? static_cast<OutputType>(input_begin[i - preceding_window])
+                              : OutputType{0};
+      return addend - drop;
+    });
+
+  thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                         delta_begin,
+                         delta_begin + input.size(),
+                         output->mutable_view().begin<OutputType>(),
+                         cuda::std::plus<OutputType>{});
+
+  return output;
+}
+
+template <typename InputType>
 std::unique_ptr<column> fixed_sum_prefix_window(column_view const& input,
                                                 size_type preceding_window,
                                                 size_type following_window,
@@ -66,6 +101,10 @@ std::unique_ptr<column> fixed_sum_prefix_window(column_view const& input,
 {
   using InputStorage = device_storage_type_t<InputType>;
   using OutputType   = device_storage_type_t<target_type_t<InputType, aggregation::SUM>>;
+
+  if (following_window == 0) {
+    return fixed_trailing_sum_scan_window<InputType>(input, preceding_window, stream, mr);
+  }
 
   auto prefix      = rmm::device_uvector<OutputType>(input.size(), stream);
   auto input_begin = input.begin<InputStorage>();
@@ -83,7 +122,7 @@ std::unique_ptr<column> fixed_sum_prefix_window(column_view const& input,
   auto output =
     make_fixed_width_column(data_type{type_to_id<target_type_t<InputType, aggregation::SUM>>()},
                             input.size(),
-                            mask_state::ALL_VALID,
+                            mask_state::UNINITIALIZED,
                             stream,
                             mr);
 
