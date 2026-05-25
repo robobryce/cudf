@@ -686,20 +686,36 @@ __device__ size_type preceding_start_hint_ascending_closed(
     if (delta_ms >= 0) {
       auto const hint = static_cast<size_type>(
         cuda::std::min(static_cast<int64_t>(i), static_cast<int64_t>(delta_ms / 1000)));
-      auto const candidate = i - hint;
+      auto const candidate        = i - hint;
+      auto constexpr linear_limit = size_type{8};
 
       if (less(orderby_begin[candidate], offset_value)) {
-        auto const start = thrust::lower_bound(
-          thrust::seq, orderby_begin + candidate + 1, orderby_begin + i + 1, offset_value, less);
-        return cuda::std::distance(orderby_begin, start);
+        size_type start{candidate + 1};
+        size_type steps{0};
+        while (start < i && less(orderby_begin[start], offset_value) && steps < linear_limit) {
+          ++start;
+          ++steps;
+        }
+
+        auto const lower = thrust::lower_bound(
+          thrust::seq, orderby_begin + start, orderby_begin + i + 1, offset_value, less);
+        return cuda::std::distance(orderby_begin, lower);
       }
 
+      size_type start{candidate};
+      size_type steps{0};
+      while (start > 0 && !less(orderby_begin[start - 1], offset_value) && steps < linear_limit) {
+        --start;
+        ++steps;
+      }
+      if (start == 0 || less(orderby_begin[start - 1], offset_value)) { return start; }
+
       size_type lo{0};
-      size_type hi{candidate + 1};
+      size_type hi{start + 1};
       size_type step{1};
 
-      while (step <= candidate) {
-        auto const probe = candidate - step;
+      while (step <= start) {
+        auto const probe = start - step;
         if (less(orderby_begin[probe], offset_value)) {
           lo = probe + 1;
           break;
@@ -707,7 +723,7 @@ __device__ size_type preceding_start_hint_ascending_closed(
 
         hi = probe + 1;
         if (probe == 0) { break; }
-        step = step > (candidate / 2) ? candidate + 1 : step * 2;
+        step = step > (start / 2) ? start + 1 : step * 2;
       }
 
       auto const lower =
@@ -1001,24 +1017,44 @@ struct direct_range_sum_orderby_dispatcher {
           auto output =
             make_fixed_width_column(result_type, input.size(), mask_state::UNALLOCATED, stream, mr);
           auto const output_data = output->mutable_view().data<ResultDeviceType>();
-          auto d_orderby              = column_device_view::create(orderby, stream);
-          auto constexpr block_size   = 256;
-          auto const grid             = cudf::detail::grid_1d(input.size(), block_size);
-          range_sum_row_deltas_asc_zero_all_valid<OrderbyType,
-                                                  RangeDeviceType,
-                                                  InputDeviceType,
-                                                  block_size>
-            <<<grid.num_blocks, block_size, 0, stream.value()>>>(
-              input.size(),
-              input.begin<InputDeviceType>(),
-              d_orderby->begin<OrderbyType>(),
-              static_cast<RangeScalarType const&>(preceding.range_scalar()).data(),
-              output_data);
-          CUDF_CHECK_CUDA(stream.value());
+          auto d_orderby        = column_device_view::create(orderby, stream);
+          auto const input_data = input.begin<InputDeviceType>();
+          auto const orderby_begin = d_orderby->begin<OrderbyType>();
+          auto const preceding_data =
+            static_cast<RangeScalarType const&>(preceding.range_scalar()).data();
+          auto const num_rows = input.size();
+          auto const delta_begin = cudf::detail::make_counting_transform_iterator(
+            size_type{0},
+            cuda::proclaim_return_type<int64_t>(
+              [input_data, orderby_begin, preceding_data, num_rows] __device__(size_type row) {
+                auto const row_value = orderby_begin[row];
+                if (row > 0 && orderby_begin[row - 1] == row_value) { return int64_t{0}; }
+
+                auto const group_end =
+                  row + following_zero_distance_ascending(row, num_rows, orderby_begin) + 1;
+                auto const start =
+                  preceding_start_hint_ascending_closed(row, orderby_begin, preceding_data);
+                auto const previous_start = [&]() {
+                  if (row == 0) { return size_type{0}; }
+
+                  auto const [previous_offset, _] =
+                    rolling::saturating<cuda::std::minus<>>{}(orderby_begin[row - 1],
+                                                               *preceding_data);
+                  rolling::less<OrderbyType> less{};
+                  auto previous = start;
+                  while (previous > 0 && !less(orderby_begin[previous - 1], previous_offset)) {
+                    --previous;
+                  }
+                  return previous;
+                }();
+
+                return sum_input_range(input_data, row, group_end) -
+                       sum_input_range(input_data, previous_start, start);
+              }));
 
           thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                                 output_data,
-                                 output_data + input.size(),
+                                 delta_begin,
+                                 delta_begin + input.size(),
                                  output_data);
           output->set_null_count(0);
           return output;
